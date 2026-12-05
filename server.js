@@ -37,6 +37,9 @@ function serializeCollabPeers(room) {
       peer_id: peer.peerId,
       name: peer.name,
       color: peer.color,
+      discord: peer.discord || "",
+      avatar_url: peer.avatarUrl || "",
+      ping_ms: Number(peer.pingMs || 0),
       is_host: peer.peerId === room.hostId,
     });
   }
@@ -68,14 +71,18 @@ function removeClientFromCollab(ws) {
   const leaving = room.peers.get(peerId);
   room.peers.delete(peerId);
 
-  if (room.peers.size === 0) {
+  if (peerId === room.hostId || room.peers.size === 0) {
+    // Por seguridad, si el creador principal sale, se cierra la sala (no cambia de host)
+    for (const other of room.peers.values()) {
+      other.ws.collabCode = null;
+      other.ws.collabPeerId = null;
+      sendJson(other.ws, {
+        type: "collab_closed",
+        reason: "El creador principal salió. La sala fue cerrada.",
+      });
+    }
     collabRooms.delete(code);
     return;
-  }
-
-  if (peerId === room.hostId) {
-    const nextPeer = room.peers.values().next().value;
-    if (nextPeer) room.hostId = nextPeer.peerId;
   }
 
   const peersList = serializeCollabPeers(room);
@@ -280,12 +287,41 @@ const server = http.createServer((req, res) => {
   res.end("Not Found");
 });
 
+const MAX_GLOBAL_CHAT_HISTORY = 35;
+const CHAT_MAX_LEN = 180;
+const CHAT_RATE_LIMIT_MS = 1200;
+const chatClients = new Map(); // userId -> ws
+const globalChatHistory = [];
+
+function broadcastChat(payload, excludeWs = null) {
+  const raw = JSON.stringify(payload);
+  for (const clientWs of chatClients.values()) {
+    if (clientWs !== excludeWs && clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(raw);
+    }
+  }
+}
+
+function removeClientFromChat(ws) {
+  const userId = ws.chatUserId;
+  if (!userId) return;
+  ws.chatUserId = null;
+  if (chatClients.get(userId) === ws) {
+    chatClients.delete(userId);
+    broadcastChat({ type: "chat_user_offline", user_id: userId });
+  }
+}
+
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws) => {
   ws.isAlive = true;
   ws.roomCode = null;
   ws.peerId = null;
+  ws.chatUserId = null;
+  ws.chatUserName = "";
+  ws.chatNumeroId = 0;
+  ws.lastChatAt = 0;
 
   ws.on("pong", () => {
     ws.isAlive = true;
@@ -544,6 +580,8 @@ wss.on("connection", (ws) => {
       removeClientFromCollab(ws);
       const code = generateCollabCode();
       const playerName = String(data.player_name || "Creador").slice(0, 28);
+      const discord = String(data.discord || "").slice(0, 36);
+      const avatarUrl = String(data.avatar_url || "").slice(0, 300);
       const projectName = String(data.project_name || "Proyecto Online").slice(0, 48);
       const snapshot = data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {};
       const room = {
@@ -556,7 +594,7 @@ wss.on("connection", (ws) => {
         snapshot,
         peers: new Map(),
       };
-      room.peers.set(1, { peerId: 1, name: playerName, color: COLLAB_COLORS[0], ws });
+      room.peers.set(1, { peerId: 1, name: playerName, color: COLLAB_COLORS[0], discord, avatarUrl, ws });
       collabRooms.set(code, room);
       ws.collabCode = code;
       ws.collabPeerId = 1;
@@ -586,8 +624,10 @@ wss.on("connection", (ws) => {
       }
       const peerId = room.nextPeerId++;
       const playerName = String(data.player_name || `Editor ${peerId}`).slice(0, 28);
+      const discord = String(data.discord || "").slice(0, 36);
+      const avatarUrl = String(data.avatar_url || "").slice(0, 300);
       const color = COLLAB_COLORS[(peerId - 1) % COLLAB_COLORS.length];
-      room.peers.set(peerId, { peerId, name: playerName, color, ws });
+      room.peers.set(peerId, { peerId, name: playerName, color, discord, avatarUrl, ws });
       ws.collabCode = code;
       ws.collabPeerId = peerId;
 
@@ -698,8 +738,170 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (type === "collab_ping") {
+      sendJson(ws, { type: "collab_pong", t: Number(data.t || 0) });
+      return;
+    }
+
+    if (type === "collab_ping_report") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || !ws.collabPeerId) return;
+      const peer = room.peers.get(ws.collabPeerId);
+      if (!peer) return;
+      peer.pingMs = Math.max(0, Math.min(9999, Math.round(Number(data.ping_ms || 0))));
+      const peersList = serializeCollabPeers(room);
+      for (const other of room.peers.values()) {
+        sendJson(other.ws, { type: "collab_peers_updated", peers: peersList });
+      }
+      return;
+    }
+
     if (type === "collab_leave") {
       removeClientFromCollab(ws);
+      return;
+    }
+
+    // ── CHAT GLOBAL Y PRIVADO EN MEMORIA (CERO BASE DE DATOS) ───────────
+    if (type === "chat_auth") {
+      const userId = String(data.user_id || "").trim().slice(0, 64);
+      const name = String(data.name || "Conductor").trim().slice(0, 32) || "Conductor";
+      const numeroId = Math.max(0, Number(data.numero_id || 0));
+      if (!userId) {
+        sendJson(ws, { type: "chat_error", message: "ID de usuario requerido para el chat." });
+        return;
+      }
+
+      if (ws.chatUserId && ws.chatUserId !== userId) {
+        removeClientFromChat(ws);
+      }
+
+      const prevWs = chatClients.get(userId);
+      if (prevWs && prevWs !== ws) {
+        prevWs.chatUserId = null;
+      }
+
+      ws.chatUserId = userId;
+      ws.chatUserName = name;
+      ws.chatNumeroId = numeroId;
+      chatClients.set(userId, ws);
+
+      onlinePlayers.set(userId, {
+        id: userId,
+        name,
+        level: Math.max(0, Number(data.level || 0)),
+        discord: String(data.discord || "").trim().slice(0, 36),
+        provider: String(data.provider || "").trim().slice(0, 32),
+        status: String(data.status || "En linea").trim().slice(0, 32),
+        avatarUrl: String(data.avatar_url || "").trim().slice(0, 300),
+        lastSeen: Date.now(),
+      });
+
+      sendJson(ws, {
+        type: "chat_ready",
+        user_id: userId,
+        global_history: globalChatHistory,
+        online_ids: Array.from(chatClients.keys()),
+      });
+
+      broadcastChat({
+        type: "chat_user_online",
+        user_id: userId,
+        name,
+        numero_id: numeroId,
+      }, ws);
+      return;
+    }
+
+    if (type === "chat_global_send") {
+      if (!ws.chatUserId) {
+        sendJson(ws, { type: "chat_error", message: "Debes iniciar sesión en el chat primero." });
+        return;
+      }
+      const now = Date.now();
+      if (now - ws.lastChatAt < CHAT_RATE_LIMIT_MS) {
+        sendJson(ws, { type: "chat_rate_limited", message: "Espera un momento antes de enviar otro mensaje." });
+        return;
+      }
+      const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
+      if (!text) return;
+      ws.lastChatAt = now;
+
+      const msgEntry = {
+        id: `${now}-${Math.floor(Math.random() * 10000)}`,
+        from_id: ws.chatUserId,
+        from_name: ws.chatUserName || "Conductor",
+        from_numero_id: ws.chatNumeroId || 0,
+        text,
+        ts: now,
+      };
+      globalChatHistory.push(msgEntry);
+      if (globalChatHistory.length > MAX_GLOBAL_CHAT_HISTORY) {
+        globalChatHistory.shift();
+      }
+      broadcastChat({ type: "chat_global_msg", message: msgEntry });
+      return;
+    }
+
+    if (type === "chat_private_send") {
+      if (!ws.chatUserId) {
+        sendJson(ws, { type: "chat_error", message: "Debes iniciar sesión en el chat primero." });
+        return;
+      }
+      const now = Date.now();
+      if (now - ws.lastChatAt < 800) {
+        sendJson(ws, { type: "chat_rate_limited", message: "Espera un momento antes de enviar otro mensaje." });
+        return;
+      }
+      const toId = String(data.to_id || "").trim().slice(0, 64);
+      const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
+      if (!toId || !text) return;
+
+      const targetWs = chatClients.get(toId);
+      if (!targetWs || targetWs.readyState !== WebSocket.OPEN) {
+        sendJson(ws, {
+          type: "chat_private_error",
+          to_id: toId,
+          message: "El jugador ya no está conectado.",
+        });
+        return;
+      }
+      ws.lastChatAt = now;
+
+      const msgEntry = {
+        id: `${now}-${Math.floor(Math.random() * 10000)}`,
+        from_id: ws.chatUserId,
+        from_name: ws.chatUserName || "Conductor",
+        from_numero_id: ws.chatNumeroId || 0,
+        to_id: toId,
+        text,
+        ts: now,
+      };
+      sendJson(targetWs, { type: "chat_private_msg", message: msgEntry });
+      if (targetWs !== ws) {
+        sendJson(ws, { type: "chat_private_msg", message: msgEntry });
+      }
+      return;
+    }
+
+    if (type === "chat_online_query") {
+      sendJson(ws, {
+        type: "chat_online_list",
+        online_ids: Array.from(chatClients.keys()),
+      });
+      return;
+    }
+
+    if (type === "friend_request_notify") {
+      if (!ws.chatUserId) return;
+      const toId = String(data.to_id || "").trim().slice(0, 64);
+      const targetWs = chatClients.get(toId);
+      if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+        sendJson(targetWs, {
+          type: "friend_request_received",
+          from_id: ws.chatUserId,
+          from_name: ws.chatUserName || "Conductor",
+        });
+      }
       return;
     }
   });
@@ -707,11 +909,13 @@ wss.on("connection", (ws) => {
   ws.on("close", () => {
     removeClientFromRoom(ws);
     removeClientFromCollab(ws);
+    removeClientFromChat(ws);
   });
 
   ws.on("error", () => {
     removeClientFromRoom(ws);
     removeClientFromCollab(ws);
+    removeClientFromChat(ws);
   });
 });
 
