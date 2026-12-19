@@ -101,6 +101,82 @@ function removeClientFromCollab(ws) {
 const ONLINE_TTL_MS = 90 * 1000;
 const onlinePlayers = new Map();
 
+// ── Estado Administrativo en memoria (Anuncios, Tickets y Moderación) ───────
+const ADMIN_API_KEY = String(process.env.ADMIN_API_KEY || "").trim();
+const ticketsStore = new Map(); // ticketId -> { id, category, discord_category_id, player_name, priority, status, created_at, updated_at, messages: [], ws }
+const announcementsStore = []; // { id, title, message, type, priority, duration_sec, active, author, created_at }
+const MAX_ANNOUNCEMENTS = 40;
+const MAX_TICKETS = 200;
+
+function isLocalAddress(addr) {
+  const a = String(addr || "");
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+function isAdminAuthorized(req) {
+  if (ADMIN_API_KEY) {
+    const provided = String(req.headers["x-admin-key"] || "").trim();
+    return provided === ADMIN_API_KEY;
+  }
+  return isLocalAddress(req.socket && req.socket.remoteAddress);
+}
+
+function setCorsHeaders(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key");
+}
+
+function sendHttpJson(res, status, payload) {
+  setCorsHeaders(res);
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req, maxBytes = 65536) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > maxBytes) {
+        req.destroy();
+        reject(new Error("Payload demasiado grande"));
+      }
+    });
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(body || "{}"));
+      } catch {
+        reject(new Error("JSON inválido"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function serializeTicket(t) {
+  return {
+    id: t.id,
+    category: t.category,
+    discord_category_id: t.discord_category_id,
+    player_name: t.player_name,
+    priority: t.priority,
+    status: t.status,
+    created_at: t.created_at,
+    updated_at: t.updated_at,
+    messages: t.messages,
+  };
+}
+
+function broadcastAllWs(payload) {
+  const raw = JSON.stringify(payload);
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(raw);
+    }
+  }
+}
+
 function pruneOnlinePlayers() {
   const now = Date.now();
   for (const [id, entry] of onlinePlayers.entries()) {
@@ -152,6 +228,7 @@ function serializeRoomSummary(room) {
     max_players: MAX_PLAYERS_PER_ROOM,
     started: room.started,
     map_name: room.mapName,
+    map_id: room.mapId || "",
   };
 }
 
@@ -227,30 +304,246 @@ function removeClientFromRoom(ws) {
   broadcastRoomList();
 }
 
-const server = http.createServer((req, res) => {
-  if (req.url === "/health" || req.url === "/") {
+const server = http.createServer(async (req, res) => {
+  const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const pathname = reqUrl.pathname;
+
+  if (req.method === "OPTIONS") {
+    setCorsHeaders(res);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/health" || pathname === "/") {
     pruneOnlinePlayers();
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        status: "ok",
-        service: "nuestra-tierra-webrtc-signaling",
-        active_rooms: rooms.size,
-        active_collab_rooms: collabRooms.size,
-        online_players: onlinePlayers.size,
-      })
-    );
+    sendHttpJson(res, 200, {
+      status: "ok",
+      service: "nuestra-tierra-webrtc-signaling",
+      active_rooms: rooms.size,
+      active_collab_rooms: collabRooms.size,
+      online_players: onlinePlayers.size,
+      open_tickets: Array.from(ticketsStore.values()).filter((t) => t.status === "abierto").length,
+      active_announcements: announcementsStore.filter((a) => a.active).length,
+    });
     return;
   }
 
-  if (req.method === "GET" && req.url === "/online") {
+  if (req.method === "GET" && pathname === "/online") {
     const players = getOnlinePlayersList();
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ count: players.length, players }));
+    sendHttpJson(res, 200, { count: players.length, players });
     return;
   }
 
-  if (req.method === "POST" && req.url === "/presence") {
+  if (req.method === "GET" && pathname === "/announcements") {
+    const active = announcementsStore.filter((a) => a.active);
+    sendHttpJson(res, 200, { announcements: active });
+    return;
+  }
+
+  // ── Endpoints Administrativos (/admin/*) ────────────────────────────────
+  if (pathname.startsWith("/admin/")) {
+    if (!isAdminAuthorized(req)) {
+      sendHttpJson(res, 401, {
+        ok: false,
+        error: ADMIN_API_KEY
+          ? "Clave X-Admin-Key inválida o ausente."
+          : "Acceso admin restringido a localhost hasta definir ADMIN_API_KEY.",
+      });
+      return;
+    }
+
+    try {
+      if (req.method === "GET" && pathname === "/admin/status") {
+        pruneOnlinePlayers();
+        const activeRooms = Array.from(rooms.values()).map((r) => serializeRoomSummary(r));
+        const activeCollab = Array.from(collabRooms.values()).map((r) => serializeCollabSummary(r));
+        const tickets = Array.from(ticketsStore.values()).sort((a, b) => b.updated_at - a.updated_at);
+        sendHttpJson(res, 200, {
+          ok: true,
+          ts: Date.now(),
+          uptime_sec: Math.round(process.uptime()),
+          ws_clients: wss.clients.size,
+          chat_clients: chatClients.size,
+          online_players: getOnlinePlayersList(),
+          rooms: activeRooms,
+          collab_rooms: activeCollab,
+          open_tickets: tickets.filter((t) => t.status === "abierto").length,
+          total_tickets: tickets.length,
+          announcements_count: announcementsStore.filter((a) => a.active).length,
+          global_chat_history: globalChatHistory.slice(-25),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/admin/announcements") {
+        sendHttpJson(res, 200, { ok: true, announcements: announcementsStore });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/admin/announcements") {
+        const data = await readJsonBody(req);
+        const title = String(data.title || "Anuncio Oficial").trim().slice(0, 80);
+        const message = String(data.message || "").trim().slice(0, 400);
+        if (!message) {
+          sendHttpJson(res, 400, { ok: false, error: "El mensaje del anuncio es obligatorio." });
+          return;
+        }
+        const entry = {
+          id: `ann-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          title,
+          message,
+          kind: String(data.kind || "banner").slice(0, 24),
+          priority: String(data.priority || "normal").slice(0, 20),
+          duration_sec: Math.max(3, Math.min(300, Number(data.duration_sec || 12))),
+          author: String(data.author || "Staff NT").trim().slice(0, 32),
+          active: data.active !== false,
+          created_at: Date.now(),
+        };
+        announcementsStore.unshift(entry);
+        if (announcementsStore.length > MAX_ANNOUNCEMENTS) {
+          announcementsStore.pop();
+        }
+        if (entry.active) {
+          broadcastAllWs({ type: "server_announcement", announcement: entry });
+        }
+        sendHttpJson(res, 201, { ok: true, announcement: entry });
+        return;
+      }
+
+      if (req.method === "DELETE" && pathname.startsWith("/admin/announcements/")) {
+        const id = pathname.replace("/admin/announcements/", "").trim();
+        const idx = announcementsStore.findIndex((a) => a.id === id);
+        if (idx === -1) {
+          sendHttpJson(res, 404, { ok: false, error: "Anuncio no encontrado." });
+          return;
+        }
+        announcementsStore.splice(idx, 1);
+        sendHttpJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/admin/tickets") {
+        const list = Array.from(ticketsStore.values())
+          .sort((a, b) => b.updated_at - a.updated_at)
+          .map(serializeTicket);
+        sendHttpJson(res, 200, { ok: true, tickets: list });
+        return;
+      }
+
+      const replyMatch = pathname.match(/^\/admin\/tickets\/([^/]+)\/reply$/);
+      if (req.method === "POST" && replyMatch) {
+        const ticketId = decodeURIComponent(replyMatch[1]);
+        const ticket = ticketsStore.get(ticketId);
+        if (!ticket) {
+          sendHttpJson(res, 404, { ok: false, error: `Ticket ${ticketId} no encontrado.` });
+          return;
+        }
+        const data = await readJsonBody(req);
+        const message = String(data.message || "").trim().slice(0, 1000);
+        const staffName = String(data.staff_name || "SOPORTE NT").trim().slice(0, 36);
+        if (!message) {
+          sendHttpJson(res, 400, { ok: false, error: "El mensaje no puede estar vacío." });
+          return;
+        }
+        const msgObj = {
+          id: `msg-${Date.now()}`,
+          sender: "staff",
+          author: staffName,
+          text: message,
+          ts: Date.now(),
+        };
+        ticket.messages.push(msgObj);
+        ticket.updated_at = Date.now();
+        if (ticket.status === "abierto") ticket.status = "en_proceso";
+        if (ticket.ws && ticket.ws.readyState === WebSocket.OPEN) {
+          sendJson(ticket.ws, {
+            action: "staff_reply",
+            ticket_id: ticketId,
+            staff_name: staffName,
+            message,
+          });
+        }
+        sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
+        return;
+      }
+
+      const closeMatch = pathname.match(/^\/admin\/tickets\/([^/]+)\/close$/);
+      if (req.method === "POST" && closeMatch) {
+        const ticketId = decodeURIComponent(closeMatch[1]);
+        const ticket = ticketsStore.get(ticketId);
+        if (!ticket) {
+          sendHttpJson(res, 404, { ok: false, error: `Ticket ${ticketId} no encontrado.` });
+          return;
+        }
+        const data = await readJsonBody(req);
+        const by = String(data.by || "Staff NT").trim().slice(0, 36);
+        ticket.status = "cerrado";
+        ticket.updated_at = Date.now();
+        if (ticket.ws && ticket.ws.readyState === WebSocket.OPEN) {
+          sendJson(ticket.ws, { action: "ticket_closed", ticket_id: ticketId, by });
+        }
+        sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/admin/chat/broadcast") {
+        const data = await readJsonBody(req);
+        const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
+        const fromName = String(data.staff_name || "STAFF NT").trim().slice(0, 32);
+        if (!text) {
+          sendHttpJson(res, 400, { ok: false, error: "El mensaje no puede estar vacío." });
+          return;
+        }
+        const msgEntry = {
+          id: `${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+          from_id: "staff-admin",
+          from_name: fromName,
+          from_numero_id: 0,
+          is_staff: true,
+          text,
+          ts: Date.now(),
+        };
+        globalChatHistory.push(msgEntry);
+        if (globalChatHistory.length > MAX_GLOBAL_CHAT_HISTORY) {
+          globalChatHistory.shift();
+        }
+        broadcastChat({ type: "chat_global_msg", message: msgEntry });
+        sendHttpJson(res, 200, { ok: true, message: msgEntry });
+        return;
+      }
+
+      const roomCloseMatch = pathname.match(/^\/admin\/rooms\/([^/]+)\/close$/);
+      if (req.method === "POST" && roomCloseMatch) {
+        const code = decodeURIComponent(roomCloseMatch[1]).toUpperCase();
+        const room = rooms.get(code);
+        if (!room) {
+          sendHttpJson(res, 404, { ok: false, error: `Sala ${code} no encontrada.` });
+          return;
+        }
+        for (const peer of room.peers.values()) {
+          peer.ws.roomCode = null;
+          peer.ws.peerId = null;
+          sendJson(peer.ws, {
+            type: "room_closed",
+            reason: "Sala cerrada por administración.",
+          });
+        }
+        rooms.delete(code);
+        broadcastRoomList();
+        sendHttpJson(res, 200, { ok: true, closed: code });
+        return;
+      }
+
+      sendHttpJson(res, 404, { ok: false, error: "Ruta admin no encontrada." });
+      return;
+    } catch (err) {
+      sendHttpJson(res, 400, { ok: false, error: err && err.message ? err.message : "Error de solicitud" });
+      return;
+    }
+  }
+
+  if (req.method === "POST" && pathname === "/presence") {
     let body = "";
     req.on("data", (chunk) => {
       if (body.length < 2048) body += chunk;
@@ -346,8 +639,34 @@ wss.on("connection", (ws) => {
       const cat = String(data.category || "ASISTENCIA GENERAL");
       const discordCategoryId = String(data.discord_category_id || "1487700686819823747");
       const playerName = String(data.player_name || "Conductor").slice(0, 32);
+      const priority = String(data.priority || "NORMAL").toUpperCase();
       const msg = String(data.message || "").slice(0, 1000);
       console.log(`[Soporte] Ticket ${ticketId} en categoria Discord ${discordCategoryId} de ${playerName} (${cat}): ${msg}`);
+
+      if (ticketsStore.size >= MAX_TICKETS) {
+        const oldestKey = ticketsStore.keys().next().value;
+        if (oldestKey) ticketsStore.delete(oldestKey);
+      }
+      ticketsStore.set(ticketId, {
+        id: ticketId,
+        category: cat,
+        discord_category_id: discordCategoryId,
+        player_name: playerName,
+        priority,
+        status: "abierto",
+        created_at: Date.now(),
+        updated_at: Date.now(),
+        ws,
+        messages: [
+          {
+            id: `msg-${Date.now()}`,
+            sender: "player",
+            author: playerName,
+            text: msg,
+            ts: Date.now(),
+          },
+        ],
+      });
 
       const botToken = process.env.DISCORD_BOT_TOKEN || "";
       const guildId = process.env.DISCORD_GUILD_ID || "";
@@ -363,7 +682,7 @@ wss.on("connection", (ws) => {
             name: channelName,
             type: 0,
             parent_id: discordCategoryId,
-            topic: `Ticket ${ticketId} | ${playerName} | ${cat} | ${data.priority || "NORMAL"}`
+            topic: `Ticket ${ticketId} | ${playerName} | ${cat} | ${priority}`
           })
         }).then((r) => r.ok ? r.json() : null).then((ch) => {
           if (ch && ch.id) {
@@ -374,7 +693,7 @@ wss.on("connection", (ws) => {
                 "Content-Type": "application/json"
               },
               body: JSON.stringify({
-                content: `**${ticketId}** | **${playerName}** (${cat} - ${data.priority || "NORMAL"})\n${msg}`
+                content: `**${ticketId}** | **${playerName}** (${cat} - ${priority})\n${msg}`
               })
             }).catch(() => {});
           }
@@ -387,7 +706,7 @@ wss.on("connection", (ws) => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            content: `**${ticketId}** [Cat: ${discordCategoryId}] | **${playerName}** (${cat} - ${data.priority || "NORMAL"})\n${msg}`
+            content: `**${ticketId}** [Cat: ${discordCategoryId}] | **${playerName}** (${cat} - ${priority})\n${msg}`
           })
         }).catch(() => {});
       }
@@ -401,10 +720,31 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (action === "ticket_reconnect") {
+      const ticketId = String(data.ticket_id || "");
+      const existing = ticketsStore.get(ticketId);
+      if (existing) {
+        existing.ws = ws;
+      }
+      return;
+    }
+
     if (action === "ticket_message") {
       const ticketId = String(data.ticket_id || "");
       const msg = String(data.message || "").slice(0, 1000);
       console.log(`[Soporte] Mensaje en ${ticketId}: ${msg}`);
+      const existing = ticketsStore.get(ticketId);
+      if (existing) {
+        existing.ws = ws;
+        existing.updated_at = Date.now();
+        existing.messages.push({
+          id: `msg-${Date.now()}`,
+          sender: "player",
+          author: existing.player_name,
+          text: msg,
+          ts: Date.now(),
+        });
+      }
       sendJson(ws, {
         action: "staff_reply",
         ticket_id: ticketId,
@@ -416,6 +756,11 @@ wss.on("connection", (ws) => {
 
     if (action === "ticket_close") {
       const ticketId = String(data.ticket_id || "");
+      const existing = ticketsStore.get(ticketId);
+      if (existing) {
+        existing.status = "cerrado";
+        existing.updated_at = Date.now();
+      }
       sendJson(ws, { action: "ticket_closed", ticket_id: ticketId, by: "Usuario" });
       return;
     }
@@ -438,6 +783,7 @@ wss.on("connection", (ws) => {
       const playerName = String(data.player_name || "Anfitrión").slice(0, 24);
       const roomName = String(data.room_name || `Sala de ${playerName}`).slice(0, 40);
       const mapName = String(data.map_name || "Principal").slice(0, 40);
+      const mapId = String(data.map_id || "").slice(0, 80);
 
       const room = {
         code,
@@ -446,6 +792,7 @@ wss.on("connection", (ws) => {
         nextPeerId: 2,
         started: false,
         mapName,
+        mapId,
         peers: new Map(),
       };
 
@@ -534,12 +881,14 @@ wss.on("connection", (ws) => {
       room.started = true;
       const scene = String(data.scene || "res://mundo/principal/PrincipalMultijugador.tscn");
       const mapName = String(data.map_name || room.mapName || "");
+      const mapId = String(data.map_id || room.mapId || "");
       const mapPath = String(data.map_path || "");
       for (const peer of room.peers.values()) {
         sendJson(peer.ws, {
           type: "game_started",
           scene,
           map_name: mapName,
+          map_id: mapId,
           map_path: mapPath,
         });
       }
