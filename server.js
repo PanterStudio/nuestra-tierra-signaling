@@ -1,5 +1,22 @@
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
 const { WebSocketServer, WebSocket } = require("ws");
+
+// Cargar .env local automáticamente si existe (sin dependencias externas)
+(function loadLocalEnv() {
+  const envPath = path.join(__dirname, ".env");
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+    if (process.env[k] === undefined) process.env[k] = v;
+  }
+})();
 
 const PORT = Number(process.env.PORT || 8080);
 const MAX_PLAYERS_PER_ROOM = 5;
@@ -159,6 +176,7 @@ function serializeTicket(t) {
     id: t.id,
     category: t.category,
     discord_category_id: t.discord_category_id,
+    discord_channel_id: t.discord_channel_id || "",
     player_name: t.player_name,
     priority: t.priority,
     status: t.status,
@@ -166,6 +184,57 @@ function serializeTicket(t) {
     updated_at: t.updated_at,
     messages: t.messages,
   };
+}
+
+function getDiscordConfigStatus() {
+  return {
+    bot_token_configured: Boolean(process.env.DISCORD_BOT_TOKEN),
+    guild_id_configured: Boolean(process.env.DISCORD_GUILD_ID),
+    ticket_category_id: String(process.env.DISCORD_TICKET_CATEGORY_ID || "1487700686819823747"),
+    announcements_channel_configured: Boolean(process.env.DISCORD_ANNOUNCEMENTS_CHANNEL_ID),
+    announcements_webhook_configured: Boolean(process.env.DISCORD_ANNOUNCEMENTS_WEBHOOK),
+    support_webhook_configured: Boolean(process.env.DISCORD_SUPPORT_WEBHOOK),
+    logs_webhook_configured: Boolean(process.env.DISCORD_LOGS_WEBHOOK),
+  };
+}
+
+async function sendDiscordChannelMessage(channelId, body) {
+  const botToken = process.env.DISCORD_BOT_TOKEN || "";
+  if (!botToken || !channelId) return false;
+  try {
+    const r = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bot ${botToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function sendDiscordWebhook(webhookUrl, body) {
+  if (!webhookUrl) return false;
+  try {
+    const r = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+function discordEmbedColor(priority) {
+  const p = String(priority || "").toLowerCase();
+  if (p === "urgente" || p === "alta") return 0xc74742;
+  if (p === "importante" || p === "evento") return 0xe0ad47;
+  return 0x38bdf8;
 }
 
 function broadcastAllWs(payload) {
@@ -406,8 +475,63 @@ const server = http.createServer(async (req, res) => {
         }
         if (entry.active) {
           broadcastAllWs({ type: "server_announcement", announcement: entry });
+          const embedPayload = {
+            embeds: [{
+              title: entry.title,
+              description: entry.message,
+              color: discordEmbedColor(entry.priority),
+              fields: [
+                { name: "Tipo", value: entry.kind, inline: true },
+                { name: "Prioridad", value: entry.priority, inline: true },
+                { name: "Publicado por", value: entry.author, inline: true },
+              ],
+              footer: { text: "Nuestra Tierra 2.0 • Anuncio Oficial" },
+              timestamp: new Date(entry.created_at).toISOString(),
+            }],
+          };
+          if (process.env.DISCORD_ANNOUNCEMENTS_WEBHOOK) {
+            entry.discord_sent = await sendDiscordWebhook(process.env.DISCORD_ANNOUNCEMENTS_WEBHOOK, embedPayload);
+          } else if (process.env.DISCORD_ANNOUNCEMENTS_CHANNEL_ID) {
+            entry.discord_sent = await sendDiscordChannelMessage(process.env.DISCORD_ANNOUNCEMENTS_CHANNEL_ID, embedPayload);
+          } else {
+            entry.discord_sent = false;
+          }
         }
         sendHttpJson(res, 201, { ok: true, announcement: entry });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/admin/discord/status") {
+        sendHttpJson(res, 200, { ok: true, discord: getDiscordConfigStatus() });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/admin/discord/test") {
+        const data = await readJsonBody(req);
+        const target = String(data.target || "announcements");
+        const payload = {
+          embeds: [{
+            title: "Prueba de Conexión — Nuestra Tierra 2.0",
+            description: "El servidor de señalización está conectado correctamente con Discord.",
+            color: 0xe0ad47,
+            timestamp: new Date().toISOString(),
+          }],
+        };
+        let sent = false;
+        if (target === "support" && process.env.DISCORD_SUPPORT_WEBHOOK) {
+          sent = await sendDiscordWebhook(process.env.DISCORD_SUPPORT_WEBHOOK, payload);
+        } else if (target === "logs" && process.env.DISCORD_LOGS_WEBHOOK) {
+          sent = await sendDiscordWebhook(process.env.DISCORD_LOGS_WEBHOOK, payload);
+        } else if (process.env.DISCORD_ANNOUNCEMENTS_WEBHOOK) {
+          sent = await sendDiscordWebhook(process.env.DISCORD_ANNOUNCEMENTS_WEBHOOK, payload);
+        } else if (process.env.DISCORD_ANNOUNCEMENTS_CHANNEL_ID) {
+          sent = await sendDiscordChannelMessage(process.env.DISCORD_ANNOUNCEMENTS_CHANNEL_ID, payload);
+        }
+        sendHttpJson(res, sent ? 200 : 400, {
+          ok: sent,
+          error: sent ? null : "No hay webhook o canal configurado para esta prueba en el servidor.",
+          discord: getDiscordConfigStatus(),
+        });
         return;
       }
 
@@ -464,6 +588,11 @@ const server = http.createServer(async (req, res) => {
             message,
           });
         }
+        if (ticket.discord_channel_id) {
+          sendDiscordChannelMessage(ticket.discord_channel_id, {
+            content: `**[${staffName}]** (desde Panel Admin): ${message}`,
+          });
+        }
         sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
         return;
       }
@@ -482,6 +611,11 @@ const server = http.createServer(async (req, res) => {
         ticket.updated_at = Date.now();
         if (ticket.ws && ticket.ws.readyState === WebSocket.OPEN) {
           sendJson(ticket.ws, { action: "ticket_closed", ticket_id: ticketId, by });
+        }
+        if (ticket.discord_channel_id) {
+          sendDiscordChannelMessage(ticket.discord_channel_id, {
+            content: `Ticket **${ticketId}** cerrado por **${by}** desde el Panel Admin.`,
+          });
         }
         sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
         return;
@@ -686,6 +820,8 @@ wss.on("connection", (ws) => {
           })
         }).then((r) => r.ok ? r.json() : null).then((ch) => {
           if (ch && ch.id) {
+            const storedTicket = ticketsStore.get(ticketId);
+            if (storedTicket) storedTicket.discord_channel_id = ch.id;
             fetch(`https://discord.com/api/v10/channels/${ch.id}/messages`, {
               method: "POST",
               headers: {
@@ -744,6 +880,11 @@ wss.on("connection", (ws) => {
           text: msg,
           ts: Date.now(),
         });
+        if (existing.discord_channel_id) {
+          sendDiscordChannelMessage(existing.discord_channel_id, {
+            content: `**${existing.player_name}** (en juego): ${msg}`,
+          });
+        }
       }
       sendJson(ws, {
         action: "staff_reply",
