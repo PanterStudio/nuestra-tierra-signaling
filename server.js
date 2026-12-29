@@ -359,6 +359,7 @@ function removeClientFromRoom(ws) {
       });
     }
     rooms.delete(code);
+    roomChatHistory.delete(code);
     broadcastRoomList();
     return;
   }
@@ -715,15 +716,27 @@ const server = http.createServer(async (req, res) => {
 });
 
 const MAX_GLOBAL_CHAT_HISTORY = 35;
+const MAX_ROOM_CHAT_HISTORY = 35;
 const CHAT_MAX_LEN = 180;
 const CHAT_RATE_LIMIT_MS = 1200;
 const chatClients = new Map(); // userId -> ws
 const globalChatHistory = [];
+const roomChatHistory = new Map(); // roomCode -> Array[msg]
 
 function broadcastChat(payload, excludeWs = null) {
   const raw = JSON.stringify(payload);
   for (const clientWs of chatClients.values()) {
     if (clientWs !== excludeWs && clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(raw);
+    }
+  }
+}
+
+function broadcastRoomChat(roomCode, payload, excludeWs = null) {
+  if (!roomCode) return;
+  const raw = JSON.stringify(payload);
+  for (const clientWs of chatClients.values()) {
+    if (clientWs !== excludeWs && clientWs.chatRoomCode === roomCode && clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(raw);
     }
   }
@@ -748,6 +761,8 @@ wss.on("connection", (ws) => {
   ws.chatUserId = null;
   ws.chatUserName = "";
   ws.chatNumeroId = 0;
+  ws.chatRoomCode = "";
+  ws.chatPeerId = 0;
   ws.lastChatAt = 0;
 
   ws.on("pong", () => {
@@ -1273,6 +1288,12 @@ wss.on("connection", (ws) => {
       ws.chatUserId = userId;
       ws.chatUserName = name;
       ws.chatNumeroId = numeroId;
+      if (typeof data.room_code === "string") {
+        ws.chatRoomCode = data.room_code.trim().toUpperCase().slice(0, 16);
+      }
+      if (data.peer_id !== undefined) {
+        ws.chatPeerId = Math.max(0, Number(data.peer_id || 0));
+      }
       chatClients.set(userId, ws);
 
       onlinePlayers.set(userId, {
@@ -1378,6 +1399,70 @@ wss.on("connection", (ws) => {
         type: "chat_online_list",
         online_ids: Array.from(chatClients.keys()),
       });
+      return;
+    }
+
+    if (type === "chat_room_join") {
+      const code = String(data.room_code || "").trim().toUpperCase().slice(0, 16);
+      ws.chatRoomCode = code;
+      if (data.peer_id !== undefined) {
+        ws.chatPeerId = Math.max(0, Number(data.peer_id || 0));
+      }
+      sendJson(ws, {
+        type: "chat_room_ready",
+        room_code: code,
+        room_history: code ? (roomChatHistory.get(code) || []) : [],
+      });
+      return;
+    }
+
+    if (type === "chat_room_leave") {
+      ws.chatRoomCode = "";
+      ws.chatPeerId = 0;
+      return;
+    }
+
+    if (type === "chat_room_send") {
+      if (!ws.chatUserId) {
+        sendJson(ws, { type: "chat_error", message: "Debes iniciar sesión en el chat primero." });
+        return;
+      }
+      const code = String(data.room_code || ws.chatRoomCode || "").trim().toUpperCase().slice(0, 16);
+      if (!code) {
+        sendJson(ws, { type: "chat_error", message: "No estás dentro de una sala." });
+        return;
+      }
+      ws.chatRoomCode = code;
+      const now = Date.now();
+      if (now - ws.lastChatAt < 700) {
+        sendJson(ws, { type: "chat_rate_limited", message: "Espera un momento antes de enviar otro mensaje." });
+        return;
+      }
+      const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
+      if (!text) return;
+      ws.lastChatAt = now;
+
+      const peerId = data.from_peer_id !== undefined ? Math.max(0, Number(data.from_peer_id || 0)) : ws.chatPeerId;
+      const msgId = String(data.id || `${now}-${Math.floor(Math.random() * 10000)}`).slice(0, 64);
+      const msgEntry = {
+        id: msgId,
+        room_code: code,
+        from_id: ws.chatUserId,
+        from_name: ws.chatUserName || "Conductor",
+        from_peer_id: peerId,
+        text,
+        ts: now,
+      };
+      let hist = roomChatHistory.get(code);
+      if (!hist) {
+        hist = [];
+        roomChatHistory.set(code, hist);
+      }
+      hist.push(msgEntry);
+      if (hist.length > MAX_ROOM_CHAT_HISTORY) {
+        hist.shift();
+      }
+      broadcastRoomChat(code, { type: "chat_room_msg", message: msgEntry });
       return;
     }
 
