@@ -1427,6 +1427,7 @@ wss.on("connection", (ws) => {
     if (type === "collab_create") {
       removeClientFromCollab(ws);
       const preferred = String(data.preferred_code || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+      const userId = String(data.user_id || "").trim().slice(0, 64);
       const playerName = String(data.player_name || "Creador").slice(0, 28);
       const discord = String(data.discord || "").slice(0, 36);
       const avatarUrl = String(data.avatar_url || "").slice(0, 300);
@@ -1441,6 +1442,7 @@ wss.on("connection", (ws) => {
           existing.graceTimer = null;
           existing.peers.set(existing.hostId, {
             peerId: existing.hostId,
+            userId,
             name: playerName,
             color: COLLAB_COLORS[0],
             discord,
@@ -1456,6 +1458,7 @@ wss.on("connection", (ws) => {
             project_name: existing.projectName,
             revision: existing.revision,
             peers: serializeCollabPeers(existing),
+            chat_history: existing.chatHistory || [],
           });
           return;
         }
@@ -1472,10 +1475,13 @@ wss.on("connection", (ws) => {
         revision: 1,
         locked: false,
         graceTimer: null,
+        bannedKeys: new Set(),
+        chatHistory: [],
+        terrainPatches: [],
         snapshot,
         peers: new Map(),
       };
-      room.peers.set(1, { peerId: 1, name: playerName, color: COLLAB_COLORS[0], discord, avatarUrl, ws });
+      room.peers.set(1, { peerId: 1, userId, name: playerName, color: COLLAB_COLORS[0], discord, avatarUrl, ws });
       collabRooms.set(code, room);
       ws.collabCode = code;
       ws.collabPeerId = 1;
@@ -1487,6 +1493,7 @@ wss.on("connection", (ws) => {
         project_name: projectName,
         revision: room.revision,
         peers: serializeCollabPeers(room),
+        chat_history: room.chatHistory,
       });
       return;
     }
@@ -1499,16 +1506,24 @@ wss.on("connection", (ws) => {
         sendJson(ws, { type: "collab_error", message: `No existe proyecto online con código ${code}.` });
         return;
       }
+      const userId = String(data.user_id || "").trim().slice(0, 64);
+      const playerNameCheck = String(data.player_name || "").trim().slice(0, 28);
+      if (room.bannedKeys) {
+        if ((userId && room.bannedKeys.has(userId.toLowerCase())) || (playerNameCheck && room.bannedKeys.has(playerNameCheck.toLowerCase()))) {
+          sendJson(ws, { type: "collab_error", message: "Fuiste baneado de esta sala colaborativa." });
+          return;
+        }
+      }
       if (room.peers.size >= MAX_EDITORS_PER_COLLAB) {
         sendJson(ws, { type: "collab_error", message: `Proyecto lleno (máximo ${MAX_EDITORS_PER_COLLAB} editores).` });
         return;
       }
       const peerId = room.nextPeerId++;
-      const playerName = String(data.player_name || `Editor ${peerId}`).slice(0, 28);
+      const playerName = playerNameCheck || `Editor ${peerId}`;
       const discord = String(data.discord || "").slice(0, 36);
       const avatarUrl = String(data.avatar_url || "").slice(0, 300);
       const color = COLLAB_COLORS[(peerId - 1) % COLLAB_COLORS.length];
-      room.peers.set(peerId, { peerId, name: playerName, color, discord, avatarUrl, ws });
+      room.peers.set(peerId, { peerId, userId, name: playerName, color, discord, avatarUrl, ws });
       ws.collabCode = code;
       ws.collabPeerId = peerId;
 
@@ -1520,6 +1535,8 @@ wss.on("connection", (ws) => {
         project_name: room.projectName,
         revision: room.revision,
         snapshot: room.snapshot,
+        terrain_patches: room.terrainPatches || [],
+        chat_history: room.chatHistory || [],
         peers: peersList,
       });
 
@@ -1576,7 +1593,13 @@ wss.on("connection", (ws) => {
       if (category === "vias" && data.payload && typeof data.payload === "object") {
         if (data.payload.vias !== undefined) room.snapshot.carreteras = data.payload.vias;
         if (data.payload.equip !== undefined) room.snapshot.equipamiento_vias = data.payload.equip;
-      } else if (category !== "terreno") {
+      } else if (category === "terreno") {
+        if (Array.isArray(data.payload)) {
+          if (!room.terrainPatches) room.terrainPatches = [];
+          room.terrainPatches.push(data.payload);
+          if (room.terrainPatches.length > 40) room.terrainPatches.shift();
+        }
+      } else {
         room.snapshot[category] = data.payload;
       }
       room.revision += 1;
@@ -1615,7 +1638,95 @@ wss.on("connection", (ws) => {
       const target = room.peers.get(targetId);
       if (!target) return;
       sendJson(target.ws, { type: "collab_kicked", reason: "El anfitrión te retiró del proyecto." });
-      removeClientFromCollab(target.ws);
+      removeClientFromCollab(target.ws, true);
+      return;
+    }
+
+    if (type === "collab_ban") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || ws.collabPeerId !== room.hostId) return;
+      const targetId = Number(data.target_peer_id);
+      if (!targetId || targetId === room.hostId) return;
+      const target = room.peers.get(targetId);
+      if (!target) return;
+      if (!room.bannedKeys) room.bannedKeys = new Set();
+      if (target.userId) room.bannedKeys.add(String(target.userId).toLowerCase());
+      if (target.name) room.bannedKeys.add(String(target.name).toLowerCase());
+      sendJson(target.ws, { type: "collab_kicked", reason: "Fuiste baneado de esta sala por el anfitrión." });
+      removeClientFromCollab(target.ws, true);
+      sendJson(ws, { type: "collab_banned_list", count: room.bannedKeys.size, banned_name: target.name });
+      return;
+    }
+
+    if (type === "collab_unban") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || ws.collabPeerId !== room.hostId) return;
+      const key = String(data.key || "").trim().toLowerCase();
+      if (key && room.bannedKeys) room.bannedKeys.delete(key);
+      sendJson(ws, { type: "collab_banned_list", count: room.bannedKeys ? room.bannedKeys.size : 0 });
+      return;
+    }
+
+    if (type === "collab_resync") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || !ws.collabPeerId) return;
+      sendJson(ws, {
+        type: "collab_state_updated",
+        from_id: room.hostId,
+        from_name: "Servidor",
+        revision: room.revision,
+        summary: "Resincronización",
+        snapshot: room.snapshot,
+        terrain_patches: room.terrainPatches || [],
+      });
+      return;
+    }
+
+    if (type === "collab_chat") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || !ws.collabPeerId) return;
+      const now = Date.now();
+      if (now - ws.lastChatAt < 600) {
+        sendJson(ws, { type: "collab_error", message: "Espera un momento antes de enviar otro mensaje." });
+        return;
+      }
+      const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
+      if (!text) return;
+      ws.lastChatAt = now;
+      const sender = room.peers.get(ws.collabPeerId);
+      const entry = {
+        id: `${now}-${Math.floor(Math.random() * 10000)}`,
+        peer_id: ws.collabPeerId,
+        from_name: sender ? sender.name : "Editor",
+        color: sender ? sender.color : COLLAB_COLORS[0],
+        text,
+        ts: now,
+      };
+      if (!room.chatHistory) room.chatHistory = [];
+      room.chatHistory.push(entry);
+      if (room.chatHistory.length > 35) room.chatHistory.shift();
+      for (const peer of room.peers.values()) {
+        sendJson(peer.ws, { type: "collab_chat_msg", message: entry });
+      }
+      return;
+    }
+
+    if (type === "collab_cursor") {
+      const room = collabRooms.get(ws.collabCode);
+      if (!room || !ws.collabPeerId) return;
+      const sender = room.peers.get(ws.collabPeerId);
+      const payload = {
+        type: "collab_cursor_updated",
+        peer_id: ws.collabPeerId,
+        name: sender ? sender.name : "Editor",
+        color: sender ? sender.color : COLLAB_COLORS[0],
+        x: Number(data.x || 0),
+        y: Number(data.y || 0),
+        z: Number(data.z || 0),
+      };
+      for (const [id, peer] of room.peers.entries()) {
+        if (id !== ws.collabPeerId) sendJson(peer.ws, payload);
+      }
       return;
     }
 
