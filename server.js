@@ -75,7 +75,9 @@ function serializeCollabSummary(room) {
   };
 }
 
-function removeClientFromCollab(ws) {
+const ROOM_HOST_GRACE_MS = 45 * 1000;
+
+function removeClientFromCollab(ws, explicit = false) {
   const code = ws.collabCode;
   const peerId = ws.collabPeerId;
   if (!code || !peerId) return;
@@ -86,10 +88,34 @@ function removeClientFromCollab(ws) {
   if (!room) return;
 
   const leaving = room.peers.get(peerId);
-  room.peers.delete(peerId);
 
-  if (peerId === room.hostId || room.peers.size === 0) {
-    // Por seguridad, si el creador principal sale, se cierra la sala (no cambia de host)
+  if (peerId === room.hostId) {
+    if (!explicit) {
+      // Periodo de gracia para evitar que un microcorte o cambio de app del host borre la sala
+      if (room.graceTimer) clearTimeout(room.graceTimer);
+      room.graceTimer = setTimeout(() => {
+        room.graceTimer = null;
+        if (!collabRooms.has(code)) return;
+        for (const other of room.peers.values()) {
+          if (other.peerId !== room.hostId) {
+            other.ws.collabCode = null;
+            other.ws.collabPeerId = null;
+            sendJson(other.ws, {
+              type: "collab_closed",
+              reason: "El creador principal se desconectó. La sala fue cerrada.",
+            });
+          }
+        }
+        collabRooms.delete(code);
+      }, ROOM_HOST_GRACE_MS);
+      return;
+    }
+    if (room.graceTimer) {
+      clearTimeout(room.graceTimer);
+      room.graceTimer = null;
+    }
+    room.peers.delete(peerId);
+    // Por seguridad, si el creador principal sale explícitamente, se cierra la sala
     for (const other of room.peers.values()) {
       other.ws.collabCode = null;
       other.ws.collabPeerId = null;
@@ -97,6 +123,16 @@ function removeClientFromCollab(ws) {
         type: "collab_closed",
         reason: "El creador principal salió. La sala fue cerrada.",
       });
+    }
+    collabRooms.delete(code);
+    return;
+  }
+
+  room.peers.delete(peerId);
+  if (room.peers.size === 0) {
+    if (room.graceTimer) {
+      clearTimeout(room.graceTimer);
+      room.graceTimer = null;
     }
     collabRooms.delete(code);
     return;
@@ -417,7 +453,7 @@ function broadcastRoomPlayers(room) {
   }
 }
 
-function removeClientFromRoom(ws) {
+function removeClientFromRoom(ws, explicit = false) {
   const code = ws.roomCode;
   const peerId = ws.peerId;
   if (!code || !peerId) return;
@@ -428,10 +464,35 @@ function removeClientFromRoom(ws) {
 
   if (!room) return;
 
-  room.peers.delete(peerId);
-
-  if (peerId === room.hostId || room.peers.size === 0) {
-    // Si el host sale, cerrar la sala y avisar a los demás
+  if (peerId === room.hostId) {
+    if (!explicit) {
+      // Periodo de gracia para evitar que un cambio de app (WhatsApp/Discord) o microcorte borre la sala
+      if (room.graceTimer) clearTimeout(room.graceTimer);
+      room.graceTimer = setTimeout(() => {
+        room.graceTimer = null;
+        if (!rooms.has(code)) return;
+        for (const other of room.peers.values()) {
+          if (other.peerId !== room.hostId) {
+            other.ws.roomCode = null;
+            other.ws.peerId = null;
+            sendJson(other.ws, {
+              type: "room_closed",
+              reason: "El anfitrión se desconectó. La sala fue cerrada.",
+            });
+          }
+        }
+        rooms.delete(code);
+        roomChatHistory.delete(code);
+        broadcastRoomList();
+      }, ROOM_HOST_GRACE_MS);
+      return;
+    }
+    if (room.graceTimer) {
+      clearTimeout(room.graceTimer);
+      room.graceTimer = null;
+    }
+    room.peers.delete(peerId);
+    // Si el host sale explícitamente, cerrar la sala y avisar a los demás
     for (const other of room.peers.values()) {
       other.ws.roomCode = null;
       other.ws.peerId = null;
@@ -439,6 +500,18 @@ function removeClientFromRoom(ws) {
         type: "room_closed",
         reason: "El anfitrión cerró la sala.",
       });
+    }
+    rooms.delete(code);
+    roomChatHistory.delete(code);
+    broadcastRoomList();
+    return;
+  }
+
+  room.peers.delete(peerId);
+  if (room.peers.size === 0) {
+    if (room.graceTimer) {
+      clearTimeout(room.graceTimer);
+      room.graceTimer = null;
     }
     rooms.delete(code);
     roomChatHistory.delete(code);
@@ -1294,7 +1367,7 @@ wss.on("connection", (ws) => {
     }
 
     if (type === "leave_room") {
-      removeClientFromRoom(ws);
+      removeClientFromRoom(ws, true);
       return;
     }
 
@@ -1532,7 +1605,7 @@ wss.on("connection", (ws) => {
     }
 
     if (type === "collab_leave") {
-      removeClientFromCollab(ws);
+      removeClientFromCollab(ws, true);
       return;
     }
 
@@ -1774,7 +1847,7 @@ const heartbeat = setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
-}, 25000);
+}, 45000);
 
 wss.on("close", () => {
   clearInterval(heartbeat);
