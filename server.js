@@ -120,6 +120,88 @@ const onlinePlayers = new Map();
 
 // ── Estado Administrativo en memoria (Anuncios, Tickets y Moderación) ───────
 const ADMIN_API_KEY = String(process.env.ADMIN_API_KEY || "").trim();
+
+const fsMod = require("fs");
+const pathMod = require("path");
+const BANS_FILE = pathMod.join(__dirname, "bans.json");
+const bansStore = new Map();
+const pendingModActions = new Map();
+
+
+const REMOTE_CFG_FILE = pathMod.join(__dirname, "remote_config.json");
+const ANTICHEAT_FILE = pathMod.join(__dirname, "anticheat.json");
+let remoteConfig = {
+  min_version: "2.0.0",
+  game_maintenance: false,
+  maintenance_msg: "Servidor en mantenimiento programado.",
+  xp_multiplier: 1.0,
+  money_multiplier: 1.0,
+  welcome_msg: "¡Bienvenido a Nuestra Tierra 2.0!",
+};
+const anticheatAlerts = [];
+
+function loadStudioState() {
+  try {
+    if (fsMod.existsSync(REMOTE_CFG_FILE)) {
+      remoteConfig = { ...remoteConfig, ...JSON.parse(fsMod.readFileSync(REMOTE_CFG_FILE, "utf8")) };
+    }
+    if (fsMod.existsSync(ANTICHEAT_FILE)) {
+      const arr = JSON.parse(fsMod.readFileSync(ANTICHEAT_FILE, "utf8"));
+      if (Array.isArray(arr)) anticheatAlerts.push(...arr.slice(0, 100));
+    }
+  } catch {}
+}
+function saveRemoteConfig() {
+  try { fsMod.writeFileSync(REMOTE_CFG_FILE, JSON.stringify(remoteConfig, null, 2)); } catch {}
+}
+function saveAnticheat() {
+  try { fsMod.writeFileSync(ANTICHEAT_FILE, JSON.stringify(anticheatAlerts.slice(0, 100), null, 2)); } catch {}
+}
+
+const NOTIF_FILE = pathMod.join(__dirname, "notifications.json");
+let notificationsList = [];
+function loadNotifs() {
+  try {
+    if (fsMod.existsSync(NOTIF_FILE)) {
+      const arr = JSON.parse(fsMod.readFileSync(NOTIF_FILE, "utf8"));
+      if (Array.isArray(arr)) notificationsList = arr;
+    }
+  } catch {}
+}
+function saveNotifs() {
+  try { fsMod.writeFileSync(NOTIF_FILE, JSON.stringify(notificationsList.slice(0, 50), null, 2)); } catch {}
+}
+loadNotifs();
+
+loadStudioState();
+
+function loadBans() {
+  try {
+    if (fsMod.existsSync(BANS_FILE)) {
+      const arr = JSON.parse(fsMod.readFileSync(BANS_FILE, "utf8"));
+      if (Array.isArray(arr)) {
+        for (const b of arr) if (b && b.id) bansStore.set(String(b.id), b);
+      }
+    }
+  } catch {}
+}
+function saveBans() {
+  try {
+    fsMod.writeFileSync(BANS_FILE, JSON.stringify(Array.from(bansStore.values()), null, 2));
+  } catch {}
+}
+function getActiveBan(id) {
+  const b = bansStore.get(String(id));
+  if (!b) return null;
+  if (b.expires_at && Number(b.expires_at) <= Date.now()) {
+    bansStore.delete(String(id));
+    saveBans();
+    return null;
+  }
+  return b;
+}
+loadBans();
+
 const ticketsStore = new Map(); // ticketId -> { id, category, discord_category_id, player_name, priority, status, created_at, updated_at, messages: [], ws }
 const announcementsStore = []; // { id, title, message, type, priority, duration_sec, active, author, created_at }
 const MAX_ANNOUNCEMENTS = 40;
@@ -622,6 +704,150 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      
+      
+      
+      if (req.method === "POST" && pathname === "/admin/notifications") {
+        const d = await readJsonBody(req);
+        const item = {
+          id: String(d.id || ("NOTIF-" + Date.now())),
+          title: String(d.title || "").slice(0, 120),
+          message: String(d.message || "").slice(0, 1200),
+          image_url: String(d.image_url || "").slice(0, 500),
+          badge: String(d.badge || "AVISO").slice(0, 30),
+          play_sound: d.play_sound !== false,
+          show_on_web: d.show_on_web !== false,
+          show_on_game: d.show_on_game !== false,
+          active: d.active !== false,
+          created_at: d.created_at || Date.now(),
+        };
+        notificationsList = [item, ...notificationsList.filter((x) => x.id !== item.id)];
+        saveNotifs();
+        sendHttpJson(res, 200, { ok: true, notification: item });
+        return;
+      }
+      const notifDelMatch = pathname.match(/^\/admin\/notifications\/([^/]+)$/);
+      if (notifDelMatch && req.method === "DELETE") {
+        const nid = decodeURIComponent(notifDelMatch[1]);
+        notificationsList = notificationsList.filter((x) => x.id !== nid);
+        saveNotifs();
+        sendHttpJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/admin/config") {
+        sendHttpJson(res, 200, { ok: true, config: remoteConfig });
+        return;
+      }
+      if (req.method === "PUT" && pathname === "/admin/config") {
+        const data = await readJsonBody(req);
+        remoteConfig = {
+          ...remoteConfig,
+          ...(data.min_version !== undefined ? { min_version: String(data.min_version).slice(0, 24) } : {}),
+          ...(data.game_maintenance !== undefined ? { game_maintenance: Boolean(data.game_maintenance) } : {}),
+          ...(data.maintenance_msg !== undefined ? { maintenance_msg: String(data.maintenance_msg).slice(0, 240) } : {}),
+          ...(data.xp_multiplier !== undefined ? { xp_multiplier: Math.max(0.5, Math.min(10, Number(data.xp_multiplier) || 1)) } : {}),
+          ...(data.money_multiplier !== undefined ? { money_multiplier: Math.max(0.5, Math.min(10, Number(data.money_multiplier) || 1)) } : {}),
+          ...(data.welcome_msg !== undefined ? { welcome_msg: String(data.welcome_msg).slice(0, 240) } : {}),
+        };
+        saveRemoteConfig();
+        sendHttpJson(res, 200, { ok: true, config: remoteConfig });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/admin/anticheat") {
+        sendHttpJson(res, 200, { ok: true, alerts: anticheatAlerts });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/admin/chat") {
+        sendHttpJson(res, 200, { ok: true, messages: globalChatHistory });
+        return;
+      }
+      const roomMsgMatch = pathname.match(/^\/admin\/rooms\/([^/]+)\/message$/);
+      if (roomMsgMatch && req.method === "POST") {
+        const code = decodeURIComponent(roomMsgMatch[1]).toUpperCase();
+        const data = await readJsonBody(req);
+        const room = rooms.get(code);
+        if (!room) { sendHttpJson(res, 404, { ok: false, error: "Sala no encontrada" }); return; }
+        const text = String(data.message || "").trim().slice(0, 200);
+        for (const p of room.peers.values()) {
+          if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+            sendJson(p.ws, { type: "admin_room_notice", room: code, message: text });
+          }
+        }
+        sendHttpJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/admin/bans") {
+        const now = Date.now();
+        const list = [];
+        for (const [id, b] of bansStore.entries()) {
+          if (b.expires_at && Number(b.expires_at) <= now) continue;
+          list.push(b);
+        }
+        list.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+        sendHttpJson(res, 200, { ok: true, bans: list });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/admin/moderation/action") {
+        const data = await readJsonBody(req);
+        const pid = String(data.player_id || "").trim();
+        const pname = String(data.player_name || "Jugador").trim();
+        const type = String(data.type || "warn").trim();
+        const message = String(data.message || "").trim().slice(0, 300);
+        const by = String(data.by || "Staff NT").trim();
+        const durHours = data.duration_hours !== undefined && data.duration_hours !== null ? Number(data.duration_hours) : null;
+        if (!pid) { sendHttpJson(res, 400, { ok: false, error: "player_id requerido" }); return; }
+
+        if (type === "ban") {
+          const expiresAt = (durHours && durHours > 0) ? Date.now() + durHours * 3600 * 1000 : null;
+          const banObj = {
+            id: pid,
+            name: pname,
+            reason: message || "Incumplimiento de normas",
+            duration_hours: durHours,
+            expires_at: expiresAt,
+            banned_by: by,
+            created_at: Date.now(),
+          };
+          bansStore.set(pid, banObj);
+          saveBans();
+          sendHttpJson(res, 200, { ok: true, ban: banObj });
+          return;
+        }
+
+        const q = pendingModActions.get(pid) || [];
+        q.push({ type, message: message || (type === "kick" ? "Expulsado por el Staff." : "Advertencia del Staff."), by, ts: Date.now() });
+        pendingModActions.set(pid, q);
+        sendHttpJson(res, 200, { ok: true });
+        return;
+      }
+
+      const banIdMatch = pathname.match(/^\/admin\/bans\/([^/]+)$/);
+      if (banIdMatch && req.method === "PATCH") {
+        const bid = decodeURIComponent(banIdMatch[1]);
+        const b = bansStore.get(bid);
+        if (!b) { sendHttpJson(res, 404, { ok: false, error: "Baneo no encontrado" }); return; }
+        const data = await readJsonBody(req);
+        if (data.reason !== undefined) b.reason = String(data.reason).trim().slice(0, 300);
+        if (data.duration_hours !== undefined) {
+          const h = data.duration_hours === null ? null : Number(data.duration_hours);
+          b.duration_hours = h;
+          b.expires_at = (h && h > 0) ? Date.now() + h * 3600 * 1000 : null;
+        }
+        saveBans();
+        sendHttpJson(res, 200, { ok: true, ban: b });
+        return;
+      }
+      if (banIdMatch && req.method === "DELETE") {
+        const bid = decodeURIComponent(banIdMatch[1]);
+        bansStore.delete(bid);
+        saveBans();
+        sendHttpJson(res, 200, { ok: true });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/admin/chat/broadcast") {
         const data = await readJsonBody(req);
         const text = String(data.text || "").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX_LEN);
@@ -678,6 +904,47 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  
+  
+  if (req.method === "GET" && pathname === "/notifications/active") {
+    const active = notificationsList.filter((n) => n.active !== false);
+    res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+    res.end(JSON.stringify({ ok: true, notifications: active }));
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/config") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, config: remoteConfig }));
+    return;
+  }
+  if (req.method === "POST" && pathname === "/anticheat/alert") {
+    let body = "";
+    req.on("data", (c) => { if (body.length < 4096) body += c; });
+    req.on("end", () => {
+      try {
+        const d = JSON.parse(body || "{}");
+        anticheatAlerts.unshift({
+          id: "AC-" + Date.now(),
+          player_id: String(d.player_id || ""),
+          player_name: String(d.player_name || "Jugador"),
+          reason: String(d.reason || "Anomalía detectada"),
+          detail: String(d.detail || ""),
+          severity: String(d.severity || "alta"),
+          ts: Date.now(),
+        });
+        if (anticheatAlerts.length > 100) anticheatAlerts.length = 100;
+        saveAnticheat();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch {
+        res.writeHead(400);
+        res.end("Bad JSON");
+      }
+    });
+    return;
+  }
+
   if (req.method === "POST" && pathname === "/presence") {
     let body = "";
     req.on("data", (chunk) => {
@@ -702,7 +969,10 @@ const server = http.createServer(async (req, res) => {
         }
         const players = getOnlinePlayersList();
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, count: players.length, players }));
+        const activeBan = id ? getActiveBan(id) : null;
+        const actions = id ? (pendingModActions.get(id) || []) : [];
+        if (id && actions.length) pendingModActions.delete(id);
+        res.end(JSON.stringify({ ok: true, count: players.length, players, ban: activeBan, actions }));
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "JSON inválido" }));
