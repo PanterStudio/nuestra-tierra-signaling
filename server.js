@@ -1426,12 +1426,44 @@ wss.on("connection", (ws) => {
 
     if (type === "collab_create") {
       removeClientFromCollab(ws);
-      const code = generateCollabCode();
+      const preferred = String(data.preferred_code || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
       const playerName = String(data.player_name || "Creador").slice(0, 28);
       const discord = String(data.discord || "").slice(0, 36);
       const avatarUrl = String(data.avatar_url || "").slice(0, 300);
       const projectName = String(data.project_name || "Proyecto Online").slice(0, 48);
       const snapshot = data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {};
+
+      // Si el host se reconecta durante el periodo de gracia, conservar la sala y sus editores
+      if (preferred.length >= 4 && collabRooms.has(preferred)) {
+        const existing = collabRooms.get(preferred);
+        if (existing && existing.graceTimer) {
+          clearTimeout(existing.graceTimer);
+          existing.graceTimer = null;
+          existing.peers.set(existing.hostId, {
+            peerId: existing.hostId,
+            name: playerName,
+            color: COLLAB_COLORS[0],
+            discord,
+            avatarUrl,
+            ws,
+          });
+          ws.collabCode = preferred;
+          ws.collabPeerId = existing.hostId;
+          sendJson(ws, {
+            type: "collab_created",
+            code: preferred,
+            peer_id: existing.hostId,
+            project_name: existing.projectName,
+            revision: existing.revision,
+            peers: serializeCollabPeers(existing),
+          });
+          return;
+        }
+      }
+
+      const code = (preferred.length >= 4 && !collabRooms.has(preferred) && !rooms.has(preferred))
+        ? preferred
+        : generateCollabCode();
       const room = {
         code,
         projectName,
@@ -1439,6 +1471,7 @@ wss.on("connection", (ws) => {
         nextPeerId: 2,
         revision: 1,
         locked: false,
+        graceTimer: null,
         snapshot,
         peers: new Map(),
       };
