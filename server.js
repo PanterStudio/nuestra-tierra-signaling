@@ -238,10 +238,39 @@ function getActiveBan(id) {
 }
 loadBans();
 
-const ticketsStore = new Map(); // ticketId -> { id, category, discord_category_id, player_name, priority, status, created_at, updated_at, messages: [], ws }
+const ticketsStore = new Map(); // ticketId -> { id, category, discord_category_id, player_name, player_username, player_id, player_public_id, player_email, player_avatar, priority, status, created_at, updated_at, messages: [], ws }
+const TICKETS_FILE = path.join(__dirname, "tickets_store.json");
 const announcementsStore = []; // { id, title, message, type, priority, duration_sec, active, author, created_at }
 const MAX_ANNOUNCEMENTS = 40;
 const MAX_TICKETS = 200;
+
+function loadTicketsFromDisk() {
+  try {
+    if (!fs.existsSync(TICKETS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(TICKETS_FILE, "utf8"));
+    if (Array.isArray(raw)) {
+      for (const t of raw) {
+        if (t && t.id) {
+          ticketsStore.set(String(t.id), { ...t, ws: null });
+        }
+      }
+      console.log(`[Soporte] ${ticketsStore.size} tickets cargados desde disco.`);
+    }
+  } catch (e) {
+    console.warn("[Soporte] No se pudo cargar tickets_store.json:", e.message);
+  }
+}
+
+function saveTicketsToDisk() {
+  try {
+    const arr = Array.from(ticketsStore.values()).map((t) => ({ ...t, ws: undefined }));
+    fs.writeFileSync(TICKETS_FILE, JSON.stringify(arr, null, 2), "utf8");
+  } catch (e) {
+    console.warn("[Soporte] No se pudo guardar tickets_store.json:", e.message);
+  }
+}
+
+loadTicketsFromDisk();
 
 function isLocalAddress(addr) {
   const a = String(addr || "");
@@ -290,18 +319,122 @@ function readJsonBody(req, maxBytes = 65536) {
 }
 
 function serializeTicket(t) {
+  const playerName = String(t.player_name || "Conductor");
+  const playerUsername = String(t.player_username || playerName);
+  const playerEmail = String(t.player_email || "");
+  const playerAvatar = String(t.player_avatar || "");
   return {
     id: t.id,
     category: t.category,
     discord_category_id: t.discord_category_id,
     discord_channel_id: t.discord_channel_id || "",
-    player_name: t.player_name,
+    player_name: playerName,
+    player_username: playerUsername,
+    player_id: String(t.player_id || ""),
+    player_public_id: Number(t.player_public_id || 0),
+    player_email: playerEmail,
+    player_avatar: playerAvatar,
+    // Alias explícitos para PanterAdmin
+    nombre: playerName,
+    usuario: playerUsername,
+    correo: playerEmail,
+    icono: playerAvatar,
     priority: t.priority,
     status: t.status,
     created_at: t.created_at,
     updated_at: t.updated_at,
     messages: t.messages,
   };
+}
+
+function crearTicketEnVivo(data, wsConn = null) {
+  const ticketId = "NT-" + Math.floor(1000 + Math.random() * 9000);
+  const cat = String(data.category || "ASISTENCIA GENERAL").slice(0, 64);
+  const discordCategoryId = String(data.discord_category_id || process.env.DISCORD_TICKET_CATEGORY_ID || "1487700686819823747");
+  const playerName = String(data.player_name || data.nombre || "Conductor").slice(0, 48);
+  const playerUsername = String(data.player_username || data.usuario || playerName).slice(0, 48);
+  const playerId = String(data.player_id || data.uid || "").slice(0, 80);
+  const playerPublicId = Number(data.player_public_id || 0);
+  const playerEmail = String(data.player_email || data.correo || data.email || "").slice(0, 120);
+  const playerAvatar = String(data.player_avatar || data.icono || data.avatar || "").slice(0, 300);
+  const priority = String(data.priority || "NORMAL").toUpperCase();
+  const msg = String(data.message || "").slice(0, 1000);
+  console.log(`[Soporte] Ticket ${ticketId} de ${playerName} (@${playerUsername} | ${playerEmail || "sin correo"}) [${cat}]: ${msg}`);
+
+  if (ticketsStore.size >= MAX_TICKETS) {
+    const oldestKey = ticketsStore.keys().next().value;
+    if (oldestKey) ticketsStore.delete(oldestKey);
+  }
+  const ticket = {
+    id: ticketId,
+    category: cat,
+    discord_category_id: discordCategoryId,
+    discord_channel_id: "",
+    player_name: playerName,
+    player_username: playerUsername,
+    player_id: playerId,
+    player_public_id: playerPublicId,
+    player_email: playerEmail,
+    player_avatar: playerAvatar,
+    priority,
+    status: "abierto",
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    ws: wsConn,
+    messages: [
+      {
+        id: `msg-${Date.now()}`,
+        sender: "player",
+        author: playerName,
+        text: msg,
+        ts: Date.now(),
+      },
+    ],
+  };
+  ticketsStore.set(ticketId, ticket);
+  saveTicketsToDisk();
+
+  const botToken = process.env.DISCORD_BOT_TOKEN || "";
+  const guildId = process.env.DISCORD_GUILD_ID || "";
+  if (botToken && guildId) {
+    const channelName = `${ticketId.toLowerCase()}-${playerUsername.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "jugador"}`;
+    fetch(`https://discord.com/api/v10/guilds/${guildId}/channels`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bot ${botToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: channelName,
+        type: 0,
+        parent_id: discordCategoryId,
+        topic: `Ticket ${ticketId} | ${playerName} (@${playerUsername}) | ${playerEmail || "sin correo"} | ${cat} | ${priority}`,
+      }),
+    }).then((r) => r.ok ? r.json() : null).then((ch) => {
+      if (ch && ch.id) {
+        const storedTicket = ticketsStore.get(ticketId);
+        if (storedTicket) {
+          storedTicket.discord_channel_id = ch.id;
+          saveTicketsToDisk();
+        }
+        sendDiscordChannelMessage(ch.id, {
+          content: `**${ticketId}** | **${playerName}** (@${playerUsername}) | ${playerEmail || "sin correo"} (${cat} - ${priority})\n${msg}`,
+        });
+      }
+    }).catch(() => {});
+  }
+
+  const webhookUrl = process.env.DISCORD_SUPPORT_WEBHOOK || "";
+  if (webhookUrl) {
+    fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: `**${ticketId}** [Cat: ${discordCategoryId}] | **${playerName}** (@${playerUsername}) | ${playerEmail || "sin correo"} (${cat} - ${priority})\n${msg}`,
+      }),
+    }).catch(() => {});
+  }
+  return ticket;
 }
 
 function getDiscordConfigStatus() {
@@ -566,6 +699,89 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ── Endpoints públicos en vivo para Tickets desde el juego ──────────────
+  if (req.method === "GET" && pathname === "/tickets") {
+    const qPlayerId = String(parsedUrl.searchParams.get("player_id") || "").trim();
+    const qEmail = String(parsedUrl.searchParams.get("player_email") || "").trim().toLowerCase();
+    const qIds = String(parsedUrl.searchParams.get("ids") || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const idSet = new Set(qIds);
+    const list = Array.from(ticketsStore.values())
+      .filter((t) => {
+        if (idSet.has(t.id)) return true;
+        if (qPlayerId && String(t.player_id || "") === qPlayerId) return true;
+        if (qEmail && String(t.player_email || "").trim().toLowerCase() === qEmail) return true;
+        return false;
+      })
+      .sort((a, b) => b.updated_at - a.updated_at)
+      .map(serializeTicket);
+    sendHttpJson(res, 200, { ok: true, tickets: list });
+    return;
+  }
+
+  const pubGetMatch = pathname.match(/^\/tickets\/([^/]+)$/);
+  if (req.method === "GET" && pubGetMatch) {
+    const ticketId = decodeURIComponent(pubGetMatch[1]);
+    const ticket = ticketsStore.get(ticketId);
+    if (!ticket) {
+      sendHttpJson(res, 404, { ok: false, error: `Ticket ${ticketId} no encontrado.` });
+      return;
+    }
+    sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/tickets") {
+    try {
+      const data = await readJsonBody(req);
+      const msg = String(data.message || "").trim();
+      if (!msg) {
+        sendHttpJson(res, 400, { ok: false, error: "El mensaje del ticket no puede estar vacío." });
+        return;
+      }
+      const ticket = crearTicketEnVivo(data, null);
+      sendHttpJson(res, 200, { ok: true, ticket_id: ticket.id, ticket: serializeTicket(ticket) });
+    } catch (e) {
+      sendHttpJson(res, 400, { ok: false, error: e.message || "Error creando ticket." });
+    }
+    return;
+  }
+
+  const pubMsgMatch = pathname.match(/^\/tickets\/([^/]+)\/message$/);
+  if (req.method === "POST" && pubMsgMatch) {
+    try {
+      const ticketId = decodeURIComponent(pubMsgMatch[1]);
+      const ticket = ticketsStore.get(ticketId);
+      if (!ticket) {
+        sendHttpJson(res, 404, { ok: false, error: `Ticket ${ticketId} no encontrado.` });
+        return;
+      }
+      const data = await readJsonBody(req);
+      const msg = String(data.message || "").trim().slice(0, 1000);
+      if (!msg) {
+        sendHttpJson(res, 400, { ok: false, error: "El mensaje no puede estar vacío." });
+        return;
+      }
+      ticket.updated_at = Date.now();
+      ticket.messages.push({
+        id: `msg-${Date.now()}`,
+        sender: "player",
+        author: ticket.player_name,
+        text: msg,
+        ts: Date.now(),
+      });
+      saveTicketsToDisk();
+      if (ticket.discord_channel_id) {
+        sendDiscordChannelMessage(ticket.discord_channel_id, {
+          content: `**${ticket.player_name}** (en juego): ${msg}`,
+        });
+      }
+      sendHttpJson(res, 200, { ok: true, ticket: serializeTicket(ticket) });
+    } catch (e) {
+      sendHttpJson(res, 400, { ok: false, error: e.message || "Error enviando mensaje." });
+    }
+    return;
+  }
+
   // ── Endpoints Administrativos (/admin/*) ────────────────────────────────
   if (pathname.startsWith("/admin/")) {
     if (!isAdminAuthorized(req)) {
@@ -736,6 +952,7 @@ const server = http.createServer(async (req, res) => {
         ticket.messages.push(msgObj);
         ticket.updated_at = Date.now();
         if (ticket.status === "abierto") ticket.status = "en_proceso";
+        saveTicketsToDisk();
         if (ticket.ws && ticket.ws.readyState === WebSocket.OPEN) {
           sendJson(ticket.ws, {
             action: "staff_reply",
@@ -765,6 +982,7 @@ const server = http.createServer(async (req, res) => {
         const by = String(data.by || "Staff NT").trim().slice(0, 36);
         ticket.status = "cerrado";
         ticket.updated_at = Date.now();
+        saveTicketsToDisk();
         if (ticket.ws && ticket.ws.readyState === WebSocket.OPEN) {
           sendJson(ticket.ws, { action: "ticket_closed", ticket_id: ticketId, by });
         }
@@ -1127,89 +1345,13 @@ wss.on("connection", (ws) => {
     const action = String(data.action || "");
 
     if (action === "ticket_create") {
-      const ticketId = "NT-" + Math.floor(1000 + Math.random() * 9000);
-      const cat = String(data.category || "ASISTENCIA GENERAL");
-      const discordCategoryId = String(data.discord_category_id || "1487700686819823747");
-      const playerName = String(data.player_name || "Conductor").slice(0, 32);
-      const priority = String(data.priority || "NORMAL").toUpperCase();
-      const msg = String(data.message || "").slice(0, 1000);
-      console.log(`[Soporte] Ticket ${ticketId} en categoria Discord ${discordCategoryId} de ${playerName} (${cat}): ${msg}`);
-
-      if (ticketsStore.size >= MAX_TICKETS) {
-        const oldestKey = ticketsStore.keys().next().value;
-        if (oldestKey) ticketsStore.delete(oldestKey);
-      }
-      ticketsStore.set(ticketId, {
-        id: ticketId,
-        category: cat,
-        discord_category_id: discordCategoryId,
-        player_name: playerName,
-        priority,
-        status: "abierto",
-        created_at: Date.now(),
-        updated_at: Date.now(),
-        ws,
-        messages: [
-          {
-            id: `msg-${Date.now()}`,
-            sender: "player",
-            author: playerName,
-            text: msg,
-            ts: Date.now(),
-          },
-        ],
-      });
-
-      const botToken = process.env.DISCORD_BOT_TOKEN || "";
-      const guildId = process.env.DISCORD_GUILD_ID || "";
-      if (botToken && guildId) {
-        const channelName = `${ticketId.toLowerCase()}-${playerName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "jugador"}`;
-        fetch(`https://discord.com/api/v10/guilds/${guildId}/channels`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bot ${botToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            name: channelName,
-            type: 0,
-            parent_id: discordCategoryId,
-            topic: `Ticket ${ticketId} | ${playerName} | ${cat} | ${priority}`
-          })
-        }).then((r) => r.ok ? r.json() : null).then((ch) => {
-          if (ch && ch.id) {
-            const storedTicket = ticketsStore.get(ticketId);
-            if (storedTicket) storedTicket.discord_channel_id = ch.id;
-            fetch(`https://discord.com/api/v10/channels/${ch.id}/messages`, {
-              method: "POST",
-              headers: {
-                "Authorization": `Bot ${botToken}`,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                content: `**${ticketId}** | **${playerName}** (${cat} - ${priority})\n${msg}`
-              })
-            }).catch(() => {});
-          }
-        }).catch(() => {});
-      }
-
-      const webhookUrl = process.env.DISCORD_SUPPORT_WEBHOOK || "";
-      if (webhookUrl) {
-        fetch(webhookUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            content: `**${ticketId}** [Cat: ${discordCategoryId}] | **${playerName}** (${cat} - ${priority})\n${msg}`
-          })
-        }).catch(() => {});
-      }
-      sendJson(ws, { action: "ticket_created", ticket_id: ticketId, discord_category_id: discordCategoryId });
+      const ticket = crearTicketEnVivo(data, ws);
+      sendJson(ws, { action: "ticket_created", ticket_id: ticket.id, discord_category_id: ticket.discord_category_id });
       sendJson(ws, {
         action: "ticket_reply",
-        ticket_id: ticketId,
+        ticket_id: ticket.id,
         area: "SOPORTE NT",
-        message: `Ticket ${ticketId} registrado en Discord (categoria ${discordCategoryId}). Un miembro del equipo atendera tu caso.`
+        message: `Ticket ${ticket.id} registrado en vivo. Un miembro del equipo atendera tu caso.`
       });
       return;
     }
@@ -1223,7 +1365,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    if (action === "ticket_message") {
+    if (action === "ticket_message" || action === "ticket_send_msg") {
       const ticketId = String(data.ticket_id || "");
       const msg = String(data.message || "").slice(0, 1000);
       console.log(`[Soporte] Mensaje en ${ticketId}: ${msg}`);
@@ -1238,6 +1380,7 @@ wss.on("connection", (ws) => {
           text: msg,
           ts: Date.now(),
         });
+        saveTicketsToDisk();
         if (existing.discord_channel_id) {
           sendDiscordChannelMessage(existing.discord_channel_id, {
             content: `**${existing.player_name}** (en juego): ${msg}`,
@@ -1259,6 +1402,7 @@ wss.on("connection", (ws) => {
       if (existing) {
         existing.status = "cerrado";
         existing.updated_at = Date.now();
+        saveTicketsToDisk();
       }
       sendJson(ws, { action: "ticket_closed", ticket_id: ticketId, by: "Usuario" });
       return;
